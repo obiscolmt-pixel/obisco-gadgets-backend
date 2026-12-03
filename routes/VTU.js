@@ -1,6 +1,8 @@
 import express from 'express';
 import axios from 'axios';
 import { deductFromWallet, refundToWallet } from './wallet.js';
+import UsedReference from '../models/UsedReference.js';
+import { getUserId, requireAdmin } from '../utils/auth.js';
 
 const router = express.Router();
 
@@ -20,17 +22,100 @@ const postHeaders = () => ({
 const generateRequestId = () => {
   const now = new Date();
   const pad = (n) => String(n).padStart(2, '0');
-  return `${now.getFullYear()}${pad(now.getMonth()+1)}${pad(now.getDate())}${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}${Date.now()}`;
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}${Date.now()}`;
 };
 
 const verifyCache = new Map();
 
-// ─── GET VTPASS WALLET BALANCE ────────────────────────────────────────────────
-router.get('/balance', async (req, res) => {
+const isValidPhone = (p) => /^0\d{10}$/.test(String(p || ''));
+
+// ─── PAYSTACK: confirm this exact amount was paid ─────────────────────────────
+const verifyPaystack = async (reference, amount) => {
+  const r = await axios.get(
+    `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+    { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` } }
+  );
+  const d = r.data?.data;
+  if (d?.status !== 'success') throw new Error('Payment not confirmed');
+  if (d.amount !== Math.round(amount * 100)) throw new Error('Payment amount does not match');
+};
+
+// ─── VTPASS: use their price for data and cable, never the client's ───────────
+const getPlanPrice = async (serviceID, variationCode) => {
+  const r = await axios.get(`${PAY_URL}/service-variations?serviceID=${serviceID}`, {
+    headers: getHeaders(),
+  });
+  const plan = r.data?.content?.variations?.find((v) => v.variation_code === variationCode);
+  if (!plan) throw new Error('Plan not found');
+  return Number(plan.variation_amount);
+};
+
+// ─── SHARED PURCHASE FLOW: pay first, then deliver, refund on failure ─────────
+const processPurchase = async (req, res, { label, amount, payload }) => {
+  const userId = getUserId(req); // from the login token, never from the body
+  const { paymentMethod, paystackRef } = req.body;
+  const ref = `VTU_${Date.now()}`;
+  let paidBy;
+
+  // 1. Take payment
   try {
-    const response = await axios.get(`${PAY_URL}/balance`, {
-      headers: getHeaders()
-    });
+    if (paymentMethod === 'wallet') {
+      if (!userId) return res.status(401).json({ error: 'Login required to pay with wallet' });
+      await deductFromWallet(userId, amount, label, ref);
+      paidBy = 'wallet';
+    } else {
+      if (!paystackRef || !String(paystackRef).startsWith('vtu_')) {
+        return res.status(400).json({ error: 'Valid payment reference required' });
+      }
+      await verifyPaystack(paystackRef, amount);
+      try {
+        await UsedReference.create({ reference: paystackRef }); // blocks reuse
+      } catch {
+        return res.status(409).json({ error: 'This payment has already been used' });
+      }
+      paidBy = 'card';
+    }
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+
+  // 2. Undo payment if delivery fails
+  const undo = async (why) => {
+    if (paidBy === 'wallet') {
+      await refundToWallet(userId, amount, `Refund — ${why}`, `REFUND_${ref}`);
+    } else if (paidBy === 'card') {
+      // Release the reference so the customer can retry without paying twice
+      await UsedReference.deleteOne({ reference: paystackRef }).catch(() => {});
+      console.error(`⚠️ CARD PAYMENT NOT DELIVERED: ${paystackRef} ₦${amount} (${label}) — retry or refund manually`);
+    }
+  };
+
+  // 3. Deliver via VTpass
+  try {
+    const response = await axios.post(
+      `${PAY_URL}/pay`,
+      { request_id: generateRequestId(), ...payload },
+      { headers: postHeaders() }
+    );
+    const result = response.data;
+    console.log(`${label} response:`, JSON.stringify(result));
+
+    // 000 = delivered, 099 = still processing (do not refund, requery instead)
+    if (result?.code !== '000' && result?.code !== '099') {
+      await undo(`${label} failed`).catch((e) => console.error('Undo failed:', e.message));
+    }
+    return res.json(result);
+  } catch (error) {
+    await undo(`${label} error`).catch((e) => console.error('Undo failed:', e.message));
+    console.error(`${label} error:`, error.response?.data || error.message);
+    return res.status(500).json({ error: error.response?.data || error.message });
+  }
+};
+
+// ─── GET VTPASS WALLET BALANCE (admin only) ───────────────────────────────────
+router.get('/balance', requireAdmin, async (req, res) => {
+  try {
+    const response = await axios.get(`${PAY_URL}/balance`, { headers: getHeaders() });
     res.json(response.data);
   } catch (error) {
     console.error('Balance error:', error.response?.data || error.message);
@@ -43,7 +128,7 @@ router.get('/variations/:serviceID', async (req, res) => {
   try {
     const { serviceID } = req.params;
     const response = await axios.get(`${PAY_URL}/service-variations?serviceID=${serviceID}`, {
-      headers: getHeaders()
+      headers: getHeaders(),
     });
     res.json(response.data);
   } catch (error) {
@@ -55,8 +140,11 @@ router.get('/variations/:serviceID', async (req, res) => {
 // ─── VERIFY METER / SMART CARD ────────────────────────────────────────────────
 router.post('/verify', async (req, res) => {
   const { billersCode, serviceID, type } = req.body;
-  const cacheKey = `${billersCode}_${serviceID}_${type}`;
+  if (!billersCode || !serviceID) {
+    return res.status(400).json({ error: 'billersCode and serviceID are required' });
+  }
 
+  const cacheKey = `${billersCode}_${serviceID}_${type}`;
   if (verifyCache.has(cacheKey)) {
     const cached = verifyCache.get(cacheKey);
     if (Date.now() - cached.timestamp < 30 * 60 * 1000) {
@@ -65,18 +153,13 @@ router.post('/verify', async (req, res) => {
   }
 
   try {
-    const response = await axios.post(`${PAY_URL}/merchant-verify`, {
-      billersCode,
-      serviceID,
-      type,
-    }, {
-      headers: {
-        'api-key': process.env.VTPASS_API_KEY,
-        'secret-key': process.env.VTPASS_SECRET_KEY,
-        'Content-Type': 'application/json',
-      },
-    });
+    const response = await axios.post(
+      `${PAY_URL}/merchant-verify`,
+      { billersCode, serviceID, type },
+      { headers: postHeaders() }
+    );
 
+    if (verifyCache.size > 500) verifyCache.clear();
     verifyCache.set(cacheKey, { data: response.data, timestamp: Date.now() });
     res.json(response.data);
   } catch (error) {
@@ -88,231 +171,89 @@ router.post('/verify', async (req, res) => {
 
 // ─── BUY AIRTIME ──────────────────────────────────────────────────────────────
 router.post('/airtime', async (req, res) => {
-  try {
-    const { network, phone, amount, userId, paymentMethod } = req.body;
+  const { network, phone } = req.body;
+  const amount = Number(req.body.amount);
 
-    if (!network || !phone || !amount) {
-      return res.status(400).json({ error: 'network, phone, and amount are required' });
-    }
-    if (amount < 50) {
-      return res.status(400).json({ error: 'Minimum airtime amount is ₦50' });
-    }
-
-    const reference = `VTU_AIRTIME_${Date.now()}`;
-    if (paymentMethod === 'wallet') {
-      if (!userId) return res.status(401).json({ error: 'Login required to pay with wallet' });
-      try {
-        await deductFromWallet(userId, amount, `Airtime — ${network} ₦${amount} to ${phone}`, reference);
-      } catch (err) {
-        return res.status(400).json({ error: err.message });
-      }
-    }
-
-    const requestId = generateRequestId();
-    const payload = {
-      request_id: requestId,
-      serviceID: network,
-      amount,
-      phone,
-    };
-
-    console.log('Airtime payload:', payload);
-
-    const response = await axios.post(`${PAY_URL}/pay`, payload, { headers: postHeaders() });
-    const result = response.data;
-
-    console.log('Airtime response:', JSON.stringify(result, null, 2));
-
-    if (paymentMethod === 'wallet' && result?.code !== '000') {
-      await refundToWallet(userId, amount, `Refund — Airtime failed (${network} ₦${amount})`, `REFUND_${reference}`);
-      console.log(`↩️ Wallet refunded ₦${amount} — airtime failed`);
-    }
-
-    res.json(result);
-  } catch (error) {
-    const { userId, amount, network, phone, paymentMethod } = req.body;
-    if (paymentMethod === 'wallet' && userId) {
-      try {
-        await refundToWallet(userId, amount, `Refund — Airtime error (${network} ₦${amount})`, `REFUND_ERR_${Date.now()}`);
-        console.log(`↩️ Wallet refunded ₦${amount} — airtime server error`);
-      } catch (refundErr) {
-        console.error('Refund failed:', refundErr.message);
-      }
-    }
-    console.error('Airtime error:', error.response?.data || error.message);
-    res.status(500).json({ error: error.response?.data || error.message });
+  if (!['mtn', 'airtel', 'glo', 'etisalat'].includes(network) || !isValidPhone(phone) || !(amount >= 50)) {
+    return res.status(400).json({ error: 'Valid network, 11-digit phone and amount (min ₦50) required' });
   }
+
+  return processPurchase(req, res, {
+    label: `Airtime ${network} ₦${amount} to ${phone}`,
+    amount,
+    payload: { serviceID: network, amount, phone },
+  });
 });
 
 // ─── BUY DATA ─────────────────────────────────────────────────────────────────
 router.post('/data', async (req, res) => {
-  try {
-    const { network, phone, variationCode, amount, userId, paymentMethod } = req.body;
+  const { network, phone, variationCode } = req.body;
 
-    if (!network || !phone || !variationCode) {
-      return res.status(400).json({ error: 'network, phone, and variationCode are required' });
-    }
-
-    const reference = `VTU_DATA_${Date.now()}`;
-    if (paymentMethod === 'wallet') {
-      if (!userId) return res.status(401).json({ error: 'Login required to pay with wallet' });
-      try {
-        await deductFromWallet(userId, amount, `Data — ${network} ₦${amount} to ${phone}`, reference);
-      } catch (err) {
-        return res.status(400).json({ error: err.message });
-      }
-    }
-
-    const requestId = generateRequestId();
-
-    const response = await axios.post(`${PAY_URL}/pay`, {
-      request_id: requestId,
-      serviceID: network,
-      billersCode: phone,
-      variation_code: variationCode,
-      amount,
-      phone,
-    }, { headers: postHeaders() });
-
-    const result = response.data;
-    console.log('Data response:', JSON.stringify(result, null, 2));
-
-    if (paymentMethod === 'wallet' && result?.code !== '000') {
-      await refundToWallet(userId, amount, `Refund — Data failed (${network} ₦${amount})`, `REFUND_${reference}`);
-      console.log(`↩️ Wallet refunded ₦${amount} — data failed`);
-    }
-
-    res.json(result);
-  } catch (error) {
-    const { userId, amount, network, phone, paymentMethod } = req.body;
-    if (paymentMethod === 'wallet' && userId) {
-      try {
-        await refundToWallet(userId, amount, `Refund — Data error (${network} ₦${amount})`, `REFUND_ERR_${Date.now()}`);
-        console.log(`↩️ Wallet refunded ₦${amount} — data server error`);
-      } catch (refundErr) {
-        console.error('Refund failed:', refundErr.message);
-      }
-    }
-    console.error('Data error:', error.response?.data || error.message);
-    res.status(500).json({ error: error.response?.data || error.message });
+  if (!network || !isValidPhone(phone) || !variationCode) {
+    return res.status(400).json({ error: 'network, valid phone, and variationCode are required' });
   }
+
+  let amount;
+  try {
+    amount = await getPlanPrice(network, variationCode);
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+
+  return processPurchase(req, res, {
+    label: `Data ${network} ₦${amount} to ${phone}`,
+    amount,
+    payload: { serviceID: network, billersCode: phone, variation_code: variationCode, amount, phone },
+  });
 });
 
 // ─── PAY ELECTRICITY ──────────────────────────────────────────────────────────
 router.post('/electricity', async (req, res) => {
-  try {
-    const { disco, meterNumber, meterType, amount, phone, userId, paymentMethod } = req.body;
+  const { disco, meterNumber, meterType, phone } = req.body;
+  const amount = Number(req.body.amount);
 
-    if (!disco || !meterNumber || !meterType || !amount || !phone) {
-      return res.status(400).json({ error: 'All fields are required' });
-    }
-
-    const reference = `VTU_ELEC_${Date.now()}`;
-    if (paymentMethod === 'wallet') {
-      if (!userId) return res.status(401).json({ error: 'Login required to pay with wallet' });
-      try {
-        await deductFromWallet(userId, amount, `Electricity — ${disco} ₦${amount} (${meterNumber})`, reference);
-      } catch (err) {
-        return res.status(400).json({ error: err.message });
-      }
-    }
-
-    const requestId = generateRequestId();
-
-    const response = await axios.post(`${PAY_URL}/pay`, {
-      request_id: requestId,
-      serviceID: disco,
-      billersCode: meterNumber,
-      variation_code: meterType,
-      amount,
-      phone,
-    }, { headers: postHeaders() });
-
-    const result = response.data;
-    console.log('Electricity response:', JSON.stringify(result, null, 2));
-
-    if (paymentMethod === 'wallet' && result?.code !== '000') {
-      await refundToWallet(userId, amount, `Refund — Electricity failed (${disco} ₦${amount})`, `REFUND_${reference}`);
-      console.log(`↩️ Wallet refunded ₦${amount} — electricity failed`);
-    }
-
-    res.json(result);
-  } catch (error) {
-    const { userId, amount, disco, paymentMethod } = req.body;
-    if (paymentMethod === 'wallet' && userId) {
-      try {
-        await refundToWallet(userId, amount, `Refund — Electricity error (${disco} ₦${amount})`, `REFUND_ERR_${Date.now()}`);
-        console.log(`↩️ Wallet refunded ₦${amount} — electricity server error`);
-      } catch (refundErr) {
-        console.error('Refund failed:', refundErr.message);
-      }
-    }
-    console.error('Electricity error:', error.response?.data || error.message);
-    res.status(500).json({ error: error.response?.data || error.message });
+  if (!disco || !meterNumber || !['prepaid', 'postpaid'].includes(meterType) || !isValidPhone(phone) || !(amount >= 500)) {
+    return res.status(400).json({ error: 'All fields are required (min ₦500)' });
   }
+
+  return processPurchase(req, res, {
+    label: `Electricity ${disco} ₦${amount} (${meterNumber})`,
+    amount,
+    payload: { serviceID: disco, billersCode: meterNumber, variation_code: meterType, amount, phone },
+  });
 });
 
 // ─── PAY CABLE TV ─────────────────────────────────────────────────────────────
 router.post('/cable', async (req, res) => {
-  try {
-    const { provider, smartCardNumber, variationCode, amount, phone, userId, paymentMethod } = req.body;
+  const { provider, smartCardNumber, variationCode, phone } = req.body;
 
-    if (!provider || !smartCardNumber || !variationCode || !phone) {
-      return res.status(400).json({ error: 'All fields are required' });
-    }
-
-    const reference = `VTU_CABLE_${Date.now()}`;
-    if (paymentMethod === 'wallet') {
-      if (!userId) return res.status(401).json({ error: 'Login required to pay with wallet' });
-      try {
-        await deductFromWallet(userId, amount, `Cable TV — ${provider} ₦${amount} (${smartCardNumber})`, reference);
-      } catch (err) {
-        return res.status(400).json({ error: err.message });
-      }
-    }
-
-    const requestId = generateRequestId();
-
-    const response = await axios.post(`${PAY_URL}/pay`, {
-      request_id: requestId,
-      serviceID: provider,
-      billersCode: smartCardNumber,
-      variation_code: variationCode,
-      amount,
-      phone,
-    }, { headers: postHeaders() });
-
-    const result = response.data;
-    console.log('Cable response:', JSON.stringify(result, null, 2));
-
-    if (paymentMethod === 'wallet' && result?.code !== '000') {
-      await refundToWallet(userId, amount, `Refund — Cable failed (${provider} ₦${amount})`, `REFUND_${reference}`);
-      console.log(`↩️ Wallet refunded ₦${amount} — cable failed`);
-    }
-
-    res.json(result);
-  } catch (error) {
-    const { userId, amount, provider, paymentMethod } = req.body;
-    if (paymentMethod === 'wallet' && userId) {
-      try {
-        await refundToWallet(userId, amount, `Refund — Cable error (${provider} ₦${amount})`, `REFUND_ERR_${Date.now()}`);
-        console.log(`↩️ Wallet refunded ₦${amount} — cable server error`);
-      } catch (refundErr) {
-        console.error('Refund failed:', refundErr.message);
-      }
-    }
-    console.error('Cable error:', error.response?.data || error.message);
-    res.status(500).json({ error: error.response?.data || error.message });
+  if (!provider || !smartCardNumber || !variationCode || !isValidPhone(phone)) {
+    return res.status(400).json({ error: 'All fields are required' });
   }
+
+  let amount;
+  try {
+    amount = await getPlanPrice(provider, variationCode);
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+
+  return processPurchase(req, res, {
+    label: `Cable ${provider} ₦${amount} (${smartCardNumber})`,
+    amount,
+    payload: { serviceID: provider, billersCode: smartCardNumber, variation_code: variationCode, amount, phone },
+  });
 });
 
-// ─── QUERY TRANSACTION ────────────────────────────────────────────────────────
-router.post('/requery', async (req, res) => {
+// ─── QUERY TRANSACTION (admin only) ───────────────────────────────────────────
+router.post('/requery', requireAdmin, async (req, res) => {
   try {
     const { requestId } = req.body;
-    const response = await axios.post(`${PAY_URL}/requery`, {
-      request_id: requestId
-    }, { headers: postHeaders() });
+    const response = await axios.post(
+      `${PAY_URL}/requery`,
+      { request_id: requestId },
+      { headers: postHeaders() }
+    );
     res.json(response.data);
   } catch (error) {
     console.error('Requery error:', error.response?.data || error.message);

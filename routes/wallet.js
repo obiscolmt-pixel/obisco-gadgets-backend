@@ -30,14 +30,15 @@ router.get('/', protect, async (req, res) => {
 // ─── INITIALIZE WALLET FUNDING (Paystack) ────────────────────────────────────
 router.post('/fund', protect, async (req, res) => {
   try {
-    const { amount, email } = req.body
+    const { email } = req.body
+    const amount = Number(req.body.amount)
     const userId = req.user.id
 
-    if (!amount || amount < 100) {
+    if (!Number.isFinite(amount) || amount < 100) {
       return res.status(400).json({ message: 'Minimum funding amount is ₦100' })
     }
 
-    // Use a unique reference that identifies this as a wallet funding
+    // Reference starts with WALLET_<userId>_ so the webhook can trust it
     const reference = `WALLET_${userId}_${Date.now()}`
 
     const response = await fetch('https://api.paystack.co/transaction/initialize', {
@@ -48,7 +49,7 @@ router.post('/fund', protect, async (req, res) => {
       },
       body: JSON.stringify({
         email,
-        amount: amount * 100, // kobo
+        amount: Math.round(amount * 100), // kobo
         reference,
         metadata: {
           type: 'wallet_funding',
@@ -67,14 +68,16 @@ router.post('/fund', protect, async (req, res) => {
 })
 
 // ─── DEDUCT FROM WALLET (internal use by orders + VTU) ───────────────────────
+// Atomic: the balance check and the deduction happen in one database step,
+// so two simultaneous requests can never spend the same money twice.
 export const deductFromWallet = async (userId, amount, description, reference) => {
-  const wallet = await Wallet.findOne({ user: userId })
+  const wallet = await Wallet.findOneAndUpdate(
+    { user: userId, balance: { $gte: amount } },
+    { $inc: { balance: -amount } },
+    { new: true }
+  )
 
-  if (!wallet) throw new Error('Wallet not found')
-  if (wallet.balance < amount) throw new Error('Insufficient wallet balance')
-
-  wallet.balance -= amount
-  await wallet.save()
+  if (!wallet) throw new Error('Insufficient wallet balance')
 
   await WalletTransaction.create({
     user: userId,
@@ -90,14 +93,11 @@ export const deductFromWallet = async (userId, amount, description, reference) =
 
 // ─── REFUND TO WALLET (used when VTpass fails) ────────────────────────────────
 export const refundToWallet = async (userId, amount, description, reference) => {
-  let wallet = await Wallet.findOne({ user: userId })
-
-  if (!wallet) {
-    wallet = await Wallet.create({ user: userId, balance: 0 })
-  }
-
-  wallet.balance += amount
-  await wallet.save()
+  const wallet = await Wallet.findOneAndUpdate(
+    { user: userId },
+    { $inc: { balance: amount } },
+    { new: true, upsert: true, setDefaultsOnInsert: true }
+  )
 
   await WalletTransaction.create({
     user: userId,

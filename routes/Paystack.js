@@ -3,6 +3,7 @@ import crypto from 'crypto'
 import Order from '../models/Order.js'
 import Wallet from '../models/wallet.js'
 import WalletTransaction from '../models/walletTransaction.js'
+import UsedReference from '../models/UsedReference.js'
 
 const router = express.Router()
 
@@ -19,7 +20,7 @@ router.post('/initialize', async (req, res) => {
       },
       body: JSON.stringify({
         email,
-        amount: amount * 100,
+        amount: Math.round(Number(amount) * 100),
         reference: orderId,
         metadata,
         callback_url: 'https://www.obisco.store'
@@ -39,11 +40,10 @@ router.get('/verify/:reference', async (req, res) => {
   try {
     const { reference } = req.params
 
-    const response = await fetch(`https://api.paystack.co/transaction/verify/${reference}`, {
-      headers: {
-        Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`
-      }
-    })
+    const response = await fetch(
+      `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+      { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` } }
+    )
 
     const data = await response.json()
 
@@ -84,24 +84,41 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
         const userId = metadata.userId
         const amount = event.data.amount / 100
 
-        let wallet = await Wallet.findOne({ user: userId })
-        if (!wallet) {
-          wallet = await Wallet.create({ user: userId, balance: 0 })
+        // Only references created by /api/wallet/fund are valid funding references
+        if (!userId || !String(reference).startsWith(`WALLET_${userId}_`)) {
+          console.error('⚠️ Wallet funding with bad reference ignored:', reference)
+          return res.sendStatus(200)
         }
 
-        wallet.balance += amount
-        await wallet.save()
+        // Paystack retries webhooks: credit each reference only once
+        try {
+          await UsedReference.create({ reference: `fund_${reference}` })
+        } catch {
+          return res.sendStatus(200) // already credited
+        }
 
-        await WalletTransaction.create({
-          user: userId,
-          type: 'credit',
-          amount,
-          description: `Wallet funded via Paystack`,
-          reference,
-          status: 'success'
-        })
+        try {
+          await Wallet.findOneAndUpdate(
+            { user: userId },
+            { $inc: { balance: amount } },
+            { upsert: true, new: true, setDefaultsOnInsert: true }
+          )
 
-        console.log(`✅ Wallet credited ₦${amount} for user ${userId}`)
+          await WalletTransaction.create({
+            user: userId,
+            type: 'credit',
+            amount,
+            description: 'Wallet funded via Paystack',
+            reference,
+            status: 'success'
+          })
+
+          console.log(`✅ Wallet credited ₦${amount} for user ${userId}`)
+        } catch (e) {
+          // Let Paystack retry if crediting failed
+          await UsedReference.deleteOne({ reference: `fund_${reference}` }).catch(() => {})
+          throw e
+        }
       } else {
         // ── Regular order payment ──
         await Order.findOneAndUpdate(
