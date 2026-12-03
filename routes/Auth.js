@@ -2,7 +2,9 @@ import express from 'express'
 import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
 import User from '../models/User.js'
+import crypto from 'crypto'
 import sendEmail from '../utils/SendEmail.js'
+import { requireAdmin } from '../utils/auth.js'
 
 const router = express.Router()
 
@@ -165,7 +167,7 @@ router.post('/forgot-password', async (req, res) => {
       return res.status(404).json({ message: 'No account found with this email' })
     }
 
-    const resetCode = Math.floor(100000 + Math.random() * 900000).toString()
+    const resetCode = crypto.randomInt(100000, 1000000).toString()
     user.resetPasswordToken = resetCode
     user.resetPasswordExpires = Date.now() + 3600000
     await user.save()
@@ -262,7 +264,10 @@ router.post('/google', async (req, res) => {
     const response = await fetch(`https://www.googleapis.com/oauth2/v3/tokeninfo?id_token=${token}`)
     const googleUser = await response.json()
 
-    if (!googleUser.email) {
+    if (!googleUser.email || googleUser.email_verified === 'false') {
+      return res.status(400).json({ message: 'Invalid Google token' })
+    }
+    if (process.env.GOOGLE_CLIENT_ID && googleUser.aud !== process.env.GOOGLE_CLIENT_ID) {
       return res.status(400).json({ message: 'Invalid Google token' })
     }
 
@@ -270,7 +275,7 @@ router.post('/google', async (req, res) => {
     const isNewUser = !user
 
     if (!user) {
-      const hashedPassword = await bcrypt.hash(`google_${googleUser.sub}`, 10)
+      const hashedPassword = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10)
       user = await User.create({
         fullName: googleUser.name,
         email: googleUser.email,
@@ -328,18 +333,36 @@ router.post('/google', async (req, res) => {
 })
 
 // @route POST /api/auth/google-userinfo
+// Body: { accessToken } — the Google access token. Identity is verified with Google, never taken from the client.
 router.post('/google-userinfo', async (req, res) => {
-  const { userInfo } = req.body
+  const { accessToken } = req.body
 
   try {
-    if (!userInfo.email) {
-      return res.status(400).json({ message: 'Invalid Google user info' })
+    if (!accessToken || typeof accessToken !== 'string') {
+      return res.status(400).json({ message: 'Invalid Google token' })
+    }
+
+    if (process.env.GOOGLE_CLIENT_ID) {
+      const infoRes = await fetch(`https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=${encodeURIComponent(accessToken)}`)
+      const info = await infoRes.json()
+      if (!infoRes.ok || (info.aud !== process.env.GOOGLE_CLIENT_ID && info.azp !== process.env.GOOGLE_CLIENT_ID)) {
+        return res.status(400).json({ message: 'Invalid Google token' })
+      }
+    }
+
+    const gRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    })
+    const userInfo = await gRes.json()
+
+    if (!gRes.ok || !userInfo.email || userInfo.email_verified === false) {
+      return res.status(400).json({ message: 'Invalid Google token' })
     }
 
     let user = await User.findOne({ email: userInfo.email })
 
     if (!user) {
-      const hashedPassword = await bcrypt.hash(`google_${userInfo.sub}`, 10)
+      const hashedPassword = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10)
       user = await User.create({
         fullName: userInfo.name,
         email: userInfo.email,
@@ -348,7 +371,6 @@ router.post('/google-userinfo', async (req, res) => {
         isGoogleUser: true,
       })
 
-      // Welcome email
       try {
         await sendEmail({
           to: userInfo.email,
@@ -374,7 +396,6 @@ router.post('/google-userinfo', async (req, res) => {
         console.log('Welcome email failed:', emailErr.message)
       }
 
-      // Notify admin
       await notifyAdmin(userInfo.name, userInfo.email, 'Not provided', 'Google Sign In')
     }
 
@@ -397,7 +418,7 @@ router.post('/google-userinfo', async (req, res) => {
 })
 
 // @route GET /api/auth/users — get all users (admin)
-router.get('/users', async (req, res) => {
+router.get('/users', requireAdmin, async (req, res) => {
   try {
     const users = await User.find()
       .select('-password -resetPasswordToken -resetPasswordExpires')

@@ -29,6 +29,29 @@ const verifyCache = new Map();
 
 const isValidPhone = (p) => /^0\d{10}$/.test(String(p || ''));
 
+// ─── VTPASS FLOAT CHECK: don't take money we can't deliver on ─────────────────
+// Cached so anonymous requests can never hammer VTpass. If VTpass can't be
+// reached we allow the purchase (payment checks and refunds still protect us).
+let floatCache = { value: null, at: 0 };
+
+const hasEnoughFloat = async (amount) => {
+  try {
+    const low = floatCache.value !== null && floatCache.value < amount;
+    const ttl = low ? 10 * 1000 : 60 * 1000; // re-check sooner after a low reading, so a top-up works fast
+    if (floatCache.value === null || Date.now() - floatCache.at > ttl) {
+      const r = await axios.get(`${PAY_URL}/balance`, { headers: getHeaders(), timeout: 8000 });
+      const bal = Number(r.data?.contents?.balance);
+      if (!Number.isFinite(bal)) return true;
+      floatCache = { value: bal, at: Date.now() };
+    }
+    return floatCache.value >= amount;
+  } catch {
+    return true;
+  }
+};
+
+const FLOAT_LOW_MSG = 'Service temporarily unavailable. Please try again shortly. You have not been charged.';
+
 // ─── PAYSTACK: confirm this exact amount was paid ─────────────────────────────
 const verifyPaystack = async (reference, amount) => {
   const r = await axios.get(
@@ -61,6 +84,7 @@ const processPurchase = async (req, res, { label, amount, payload }) => {
   try {
     if (paymentMethod === 'wallet') {
       if (!userId) return res.status(401).json({ error: 'Login required to pay with wallet' });
+      if (!(await hasEnoughFloat(amount))) return res.status(503).json({ error: FLOAT_LOW_MSG });
       await deductFromWallet(userId, amount, label, ref);
       paidBy = 'wallet';
     } else {
@@ -101,6 +125,8 @@ const processPurchase = async (req, res, { label, amount, payload }) => {
     console.log(`${label} response:`, JSON.stringify(result));
 
     // 000 = delivered, 099 = still processing (do not refund, requery instead)
+    if (result?.code === '000' && floatCache.value !== null) floatCache.value -= amount;
+    if (result?.code === '018') floatCache = { value: 0, at: Date.now() }; // VTpass says our float is empty
     if (result?.code !== '000' && result?.code !== '099') {
       await undo(`${label} failed`).catch((e) => console.error('Undo failed:', e.message));
     }
@@ -121,6 +147,13 @@ router.get('/balance', requireAdmin, async (req, res) => {
     console.error('Balance error:', error.response?.data || error.message);
     res.status(500).json({ error: error.response?.data || error.message });
   }
+});
+
+// ─── CAN WE SERVE THIS AMOUNT? (called before the card payment window opens) ──
+router.get('/available', async (req, res) => {
+  const amount = Number(req.query.amount);
+  if (!(amount > 0)) return res.status(400).json({ ok: false });
+  res.json({ ok: await hasEnoughFloat(amount) });
 });
 
 // ─── GET SERVICE VARIATIONS ───────────────────────────────────────────────────
