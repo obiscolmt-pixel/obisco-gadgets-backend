@@ -94,13 +94,12 @@ router.post('/register', async (req, res) => {
               </div>
               <div style="background-color: #f9fafb; border-radius: 8px; padding: 16px; margin-top: 20px;">
                 <p style="color: #374151; font-size: 13px; font-weight: bold; margin: 0 0 8px 0;">💳 PAYMENT METHODS WE ACCEPT</p>
-                <p style="color: #6b7280; font-size: 13px; margin: 4px 0;">🏦 Fidelity Bank — 6315564573 (Ariogba Patrick Obinna)</p>
-                <p style="color: #6b7280; font-size: 13px; margin: 4px 0;">📱 OPay — 9049863067 (Ariogba Patrick Obinna)</p>
+                <p style="color: #6b7280; font-size: 13px; margin: 4px 0;">🏦 Zenith Bank — 1312864469 (Obisco Prime Limited)</p>
               </div>
             </div>
             <div style="background-color: #111827; padding: 20px; border-radius: 0 0 12px 12px; text-align: center;">
               <p style="color: #9ca3af; font-size: 12px; margin: 0;">© 2025 OBISCO Store • Lagos, Nigeria</p>
-              <p style="color: #6b7280; font-size: 11px; margin: 6px 0 0 0;">Questions? Contact us on WhatsApp: +234 904 986 3067</p>
+              <p style="color: #6b7280; font-size: 11px; margin: 6px 0 0 0;">Questions? Contact us on WhatsApp: +234 814 567 4093</p>
             </div>
           </div>
         `,
